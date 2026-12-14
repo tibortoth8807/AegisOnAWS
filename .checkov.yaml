@@ -1,0 +1,26 @@
+# Static security analysis of the Terraform modules (CI: results in GitHub code scanning).
+# Deliberate exceptions only – each with its reason; everything else is a finding to look at.
+directory:
+  - infra/modules
+  - infra/bootstrap
+framework:
+  - terraform
+compact: true
+quiet: true
+soft-fail: true # findings show up in code scanning; the build does not break while the list is being worked down
+skip-check:
+  - CKV_AWS_91    # ALB access logs        – a logging bucket per environment is a planned step (docs/well-architected.md)
+  - CKV_AWS_86    # CloudFront access logs – same
+  - CKV_AWS_18    # S3 access logs         – same
+  - CKV2_AWS_47   # WAF (Log4j rule)       – deliberate gap for cost; listed in docs/well-architected.md
+  - CKV_AWS_68    # WAF on CloudFront      – same
+  - CKV2_AWS_28   # WAF on the ALB         – the ALB only accepts CloudFront (prefix list + secret header)
+  - CKV_AWS_150   # ALB deletion protection – dev is torn down on purpose
+  - CKV_AWS_117   # Lambda in a VPC        – it calls the public CloudFront endpoint, needs no VPC resources
+  - CKV_AWS_116   # Lambda DLQ             – retries and the dead-letter queue are on the scheduler
+  - CKV_AWS_115   # Lambda concurrency limit – one run a day
+  - CKV_AWS_272   # Lambda code signing    – out of scope here
+  - CKV_AWS_338   # log retention >= 1 year – 14-90 days for cost; long-term audit is CloudTrail's job
+  - CKV_AWS_161   # RDS IAM authentication – SQL Server does not support it
+  - CKV2_AWS_57   # secret rotation        – trade-off in docs/decisions.md (ADR 3)
+  - CKV_AWS_274   # AdministratorAccess    – the apply role, gated by OIDC trust and GitHub environments

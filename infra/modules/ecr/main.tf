@@ -1,0 +1,25 @@
+# Shared by all environments (lives in live/global): the same image is promoted from dev to prod, not rebuilt.
+resource "aws_ecr_repository" "this" {
+  for_each             = toset(var.repositories)
+  name                 = each.key
+  image_tag_mutability = "IMMUTABLE" # a tag always means the same image – deployments are reproducible
+  image_scanning_configuration {
+    scan_on_push = true
+  }
+  encryption_configuration {
+    encryption_type = "KMS" # AWS managed key: images are shared across environments with their own CMKs
+  }
+}
+
+resource "aws_ecr_lifecycle_policy" "this" {
+  for_each   = aws_ecr_repository.this
+  repository = each.value.name
+  policy = jsonencode({
+    rules = [{
+      rulePriority = 1
+      description  = "Keep the last ${var.keep_images} images"
+      selection    = { tagStatus = "any", countType = "imageCountMoreThan", countNumber = var.keep_images }
+      action       = { type = "expire" }
+    }]
+  })
+}

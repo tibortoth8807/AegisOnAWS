@@ -1,0 +1,14 @@
+{
+  "name": "aegis-daily-jobs",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Runs the Aegis daily jobs through its API: scheduled by EventBridge Scheduler or called through API Gateway.",
+  "main": "index.mjs",
+  "scripts": {
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

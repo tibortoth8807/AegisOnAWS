@@ -1,0 +1,12 @@
+.terraform/
+.terragrunt-cache/
+*.tfstate
+*.tfstate.*
+*.tfplan
+crash.log
+.build/
+backend.tf
+provider.tf
+!infra/bootstrap/*.tf
+node_modules/
+.DS_Store

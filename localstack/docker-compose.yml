@@ -1,0 +1,16 @@
+# LocalStack Community: try the serverless part (Lambda, Scheduler, API Gateway, SQS, SNS, KMS) and the VPC on your
+# machine, for free, without an AWS account.
+#   docker compose -f localstack/docker-compose.yml up -d
+#   make local-apply
+services:
+  localstack:
+    image: localstack/localstack:4
+    ports: ["4566:4566"]
+    environment:
+      SERVICES: ec2,iam,sts,kms,sns,sqs,lambda,logs,cloudwatch,events,scheduler,s3,secretsmanager
+      DEBUG: "0"
+    volumes:
+      - "/var/run/docker.sock:/var/run/docker.sock" # Lambda functions run in containers
+      - "localstack-data:/var/lib/localstack"
+volumes:
+  localstack-data:

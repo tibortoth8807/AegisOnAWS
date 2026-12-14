@@ -1,0 +1,151 @@
+name: Infrastructure
+
+on:
+  pull_request:
+    paths: ['infra/**', 'lambda/**', '.github/workflows/infrastructure.yml', '.checkov.yaml', '.tflint.hcl']
+  push:
+    branches: [main]
+    paths: ['infra/**', 'lambda/**']
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Environment to plan and apply
+        type: choice
+        options: [dev, prod]
+        default: dev
+
+permissions:
+  contents: read
+  id-token: write          # OIDC: GitHub's token is exchanged for short-lived AWS credentials
+  pull-requests: write
+  security-events: write   # checkov SARIF into code scanning
+
+env:
+  TF_VERSION: latest   # pin exact versions (e.g. 1.13.x) once the account is real; "latest" keeps the portfolio repo current
+  AWS_REGION: eu-central-1
+
+jobs:
+  static:
+    name: Format, validate, lint, security scan, tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+      - name: terraform fmt
+        run: terraform fmt -recursive -check -diff infra
+      - name: terraform validate (every module, no AWS access)
+        run: |
+          for m in infra/modules/*/ infra/bootstrap/; do
+            echo "::group::$m"
+            terraform -chdir="$m" init -backend=false -input=false
+            terraform -chdir="$m" validate
+            echo "::endgroup::"
+          done
+      - uses: terraform-linters/setup-tflint@v4
+      - name: tflint
+        run: |
+          tflint --init --config "$GITHUB_WORKSPACE/.tflint.hcl"
+          tflint --recursive --config "$GITHUB_WORKSPACE/.tflint.hcl" --format compact
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - name: checkov
+        uses: bridgecrewio/checkov-action@v12
+        with:
+          config_file: .checkov.yaml
+          output_format: cli,sarif
+          output_file_path: console,checkov.sarif
+      - uses: github/codeql-action/upload-sarif@v3
+        if: always() && hashFiles('checkov.sarif') != ''
+        with:
+          sarif_file: checkov.sarif
+          category: checkov
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Lambda unit tests
+        run: npm test
+        working-directory: lambda/daily-jobs
+
+  localstack:
+    name: Apply the serverless part to LocalStack
+    needs: static
+    runs-on: ubuntu-latest
+    continue-on-error: true # informational: LocalStack's coverage of new provider features lags behind AWS
+    services:
+      localstack:
+        image: localstack/localstack:4
+        ports: ["4566:4566"]
+        env:
+          SERVICES: ec2,iam,sts,kms,sns,sqs,lambda,logs,cloudwatch,events,scheduler,s3,secretsmanager
+        volumes:
+          - /var/run/docker.sock:/var/run/docker.sock
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+      - name: Install Terragrunt
+        run: |
+          curl -sSL -o /usr/local/bin/terragrunt "https://github.com/gruntwork-io/terragrunt/releases/latest/download/terragrunt_linux_amd64"
+          chmod +x /usr/local/bin/terragrunt
+      - name: terragrunt apply (live/local)
+        working-directory: infra/live/local
+        run: terragrunt run --all --non-interactive -- apply -auto-approve
+      - name: The Lambda exists and answers (Aegis is not running here, so it reports the connection error)
+        run: |
+          pip install --quiet awscli-local
+          awslocal --region eu-central-1 lambda get-function --function-name aegis-local-daily-jobs --query 'Configuration.[Runtime,Architectures[0],State]'
+          awslocal --region eu-central-1 scheduler list-schedules --query 'Schedules[].Name'
+
+  plan:
+    name: Plan (${{ inputs.environment || 'dev' }})
+    needs: static
+    runs-on: ubuntu-latest
+    if: vars.AWS_PLAN_ROLE != ''   # skipped until the AWS account is wired up (see README, "First deployment")
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+      - name: Install Terragrunt
+        run: |
+          curl -sSL -o /usr/local/bin/terragrunt "https://github.com/gruntwork-io/terragrunt/releases/latest/download/terragrunt_linux_amd64"
+          chmod +x /usr/local/bin/terragrunt
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_PLAN_ROLE }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: terragrunt plan
+        working-directory: infra/live/${{ inputs.environment || 'dev' }}
+        run: |
+          terragrunt run --all --non-interactive -- plan -no-color -lock=false 2>&1 | tee plan.txt
+          { echo '### Plan: ${{ inputs.environment || 'dev' }}'; echo '```'; grep -E '^(Plan:|No changes|  # )' plan.txt | head -100; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+  apply:
+    name: Apply (${{ inputs.environment || 'dev' }})
+    needs: plan
+    if: github.event_name != 'pull_request' && vars.AWS_PLAN_ROLE != ''
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment || 'dev' }}   # required reviewers on prod
+    concurrency: apply-${{ inputs.environment || 'dev' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+      - name: Install Terragrunt
+        run: |
+          curl -sSL -o /usr/local/bin/terragrunt "https://github.com/gruntwork-io/terragrunt/releases/latest/download/terragrunt_linux_amd64"
+          chmod +x /usr/local/bin/terragrunt
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_APPLY_ROLE }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: terragrunt apply
+        working-directory: infra/live/${{ inputs.environment || 'dev' }}
+        run: terragrunt run --all --non-interactive -- apply -auto-approve

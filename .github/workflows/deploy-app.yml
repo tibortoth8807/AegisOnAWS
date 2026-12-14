@@ -1,0 +1,87 @@
+name: Deploy Aegis
+
+# Builds the API image and the React build from the Aegis repository and rolls them out:
+#   image -> ECR -> new ECS task definition revision -> rolling deployment (circuit breaker rolls back a bad one)
+#   React build -> S3 -> CloudFront invalidation
+# The same image tag is promoted from dev to prod (choose the tag when deploying prod).
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        type: choice
+        options: [dev, prod]
+        default: dev
+      aegis_ref:
+        description: Branch, tag or commit of tibortoth8807/Aegis to build (dev)
+        default: main
+      image_tag:
+        description: Existing image tag to promote instead of building (prod)
+        required: false
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  AWS_REGION: eu-central-1
+  REPOSITORY: aegis-api
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}   # vars per environment: AWS_DEPLOY_ROLE, ECS_CLUSTER, FRONTEND_BUCKET, DISTRIBUTION_ID
+    concurrency: deploy-${{ inputs.environment }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: tibortoth8807/Aegis
+          ref: ${{ inputs.aegis_ref }}
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE }}
+          aws-region: ${{ env.AWS_REGION }}
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+      - name: Image tag
+        id: tag
+        run: echo "tag=${{ inputs.image_tag || github.sha }}" >> "$GITHUB_OUTPUT"
+      - name: Build and push the API image
+        if: inputs.image_tag == ''
+        run: |
+          IMAGE="${{ steps.ecr.outputs.registry }}/$REPOSITORY:${{ steps.tag.outputs.tag }}"
+          docker build -f src/Aegis.Api/Dockerfile -t "$IMAGE" .
+          docker push "$IMAGE"
+      - name: Current task definition
+        run: |
+          aws ecs describe-task-definition --task-definition "${{ vars.ECS_CLUSTER }}-api" --query taskDefinition > task-definition.json
+      - id: render
+        uses: aws-actions/amazon-ecs-render-task-definition@v1
+        with:
+          task-definition: task-definition.json
+          container-name: api
+          image: ${{ steps.ecr.outputs.registry }}/${{ env.REPOSITORY }}:${{ steps.tag.outputs.tag }}
+      - name: Deploy to ECS (waits until the service is stable)
+        uses: aws-actions/amazon-ecs-deploy-task-definition@v2
+        with:
+          task-definition: ${{ steps.render.outputs.task-definition }}
+          cluster: ${{ vars.ECS_CLUSTER }}
+          service: api
+          wait-for-service-stability: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build the frontend against the same origin
+        working-directory: frontend
+        env:
+          VITE_API_URL: /   # CloudFront forwards /api/* to the load balancer
+        run: |
+          npm ci || npm install
+          npx vite build
+      - name: Upload and invalidate
+        run: |
+          aws s3 sync frontend/dist "s3://${{ vars.FRONTEND_BUCKET }}" --delete --cache-control "public,max-age=31536000,immutable" --exclude index.html
+          aws s3 cp frontend/dist/index.html "s3://${{ vars.FRONTEND_BUCKET }}/index.html" --cache-control "no-cache"
+          aws cloudfront create-invalidation --distribution-id "${{ vars.DISTRIBUTION_ID }}" --paths /index.html
+      - name: Summary
+        run: echo "Deployed image \`${{ steps.tag.outputs.tag }}\` to **${{ inputs.environment }}**" >> "$GITHUB_STEP_SUMMARY"
